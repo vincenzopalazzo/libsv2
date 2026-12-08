@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+        sanitize: [ON, OFF]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake pkgconf libsodium-dev
+          # Ubuntu 24.04's libsecp256k1 is 0.2, older than the 0.4 the
+          # handshake needs (ElligatorSwift)
+          git clone --depth 1 -b v0.7.1 https://github.com/bitcoin-core/secp256k1 /tmp/secp256k1
+          cmake -S /tmp/secp256k1 -B /tmp/secp256k1/build -DSECP256K1_ENABLE_MODULE_ELLSWIFT=ON \
+            -DSECP256K1_BUILD_TESTS=OFF -DSECP256K1_BUILD_EXHAUSTIVE_TESTS=OFF -DSECP256K1_BUILD_BENCHMARK=OFF
+          cmake --build /tmp/secp256k1/build -j"$(nproc)"
+          sudo cmake --install /tmp/secp256k1/build
+          sudo ldconfig
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_C_COMPILER=${{ matrix.cc }} -DLIBSV2_SANITIZE=${{ matrix.sanitize }}
+          cmake --build build -j"$(nproc)"
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: Install
+        run: |
+          cmake --install build --prefix "$RUNNER_TEMP/prefix"
+          PKG_CONFIG_PATH="$RUNNER_TEMP/prefix/lib/pkgconfig" pkg-config --cflags --libs libsv2

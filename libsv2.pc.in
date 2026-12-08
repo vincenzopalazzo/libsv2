@@ -1,0 +1,11 @@
+prefix=@LIBSV2_PC_PREFIX@
+libdir=@LIBSV2_PC_LIBDIR@
+includedir=@LIBSV2_PC_INCLUDEDIR@
+
+Name: libsv2
+Description: Stratum V2 in C: the Noise handshake, certificates and key files, framing, encoding and the mining messages
+URL: https://github.com/vincenzopalazzo/libsv2
+Version: @PROJECT_VERSION@
+Requires: libsodium libsecp256k1 >= 0.4.0
+Libs: -L${libdir} -lsv2
+Cflags: -I${includedir}

@@ -1,0 +1,287 @@
+/*
+ *
+ * libsv2
+ * Stratum V2 in C: the Noise handshake, certificates and key files,
+ * framing, encoding and the mining messages
+ *
+ * https://github.com/vincenzopalazzo/libsv2
+ *
+ * ---
+ *
+ * Copyright (c) 2026 Vincenzo Palazzo
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining
+ * a copy of this software and associated documentation files (the
+ * "Software"), to deal in the Software without restriction, including
+ * without limitation the rights to use, copy, modify, merge, publish,
+ * distribute, sublicense, and/or sell copies of the Software, and to
+ * permit persons to whom the Software is furnished to do so, subject to
+ * the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be
+ * included in all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+ * NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+ * LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+ * OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+ * WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ *
+ */
+
+#ifndef _SV2_NOISE_H_
+#define _SV2_NOISE_H_
+
+#include <secp256k1.h>
+
+#include "sv2_crypto.h"
+#include "sv2_frame.h"
+#include "sv2_msg_mining.h"
+
+// Stratum V2 protocol security, spec section 4.
+//
+// Handshake: Noise_NX_Secp256k1+EllSwift_ChaChaPoly_SHA256
+//
+//   -> e                        64 bytes: initiator ephemeral, ElligatorSwift
+//   <- e, ee, s, es, SIGNATURE  64 + (64+16) + (74+16) = 234 bytes
+//
+// The responder proves who it is with a SIGNATURE_NOISE_MESSAGE: a
+// certificate over its static key, signed (BIP-340 Schnorr) by a long-term
+// authority key the initiator is expected to know out of band.
+//
+// Transport: every SV2 frame becomes
+//
+//   AEAD(header, 6 bytes) -> 22 bytes
+//   AEAD(payload chunk)   -> up to 65535 bytes each, chunks of 65519 plaintext
+//
+// with one AEAD nonce per encryption and no additional data.  The header is
+// decrypted first and its msg_length tells the receiver how much ciphertext
+// follows.  There is no other length prefix on the wire.
+//
+// Nothing in here allocates.  A T_SV2_NOISE is a fixed-size struct the
+// caller owns, one per connection; the responder's long-term material lives
+// in a T_SV2_NOISE_RESPONDER_KEYS that many connections can share read-only.
+
+#define SV2_NOISE_ELLSWIFT_SIZE 64
+#define SV2_NOISE_ACT1_SIZE SV2_NOISE_ELLSWIFT_SIZE
+#define SV2_NOISE_CERT_SIZE 74
+#define SV2_NOISE_ACT2_SIZE (SV2_NOISE_ELLSWIFT_SIZE + (SV2_NOISE_ELLSWIFT_SIZE + SV2_AEAD_MAC_SIZE) + (SV2_NOISE_CERT_SIZE + SV2_AEAD_MAC_SIZE))
+
+#define SV2_NOISE_CERTIFICATE_VERSION 0
+#define SV2_NOISE_CERT_TIME_LEEWAY 10
+
+// Encrypted frame geometry
+#define SV2_NOISE_ENC_HEADER_SIZE (SV2_FRAME_HEADER_SIZE + SV2_AEAD_MAC_SIZE)
+#define SV2_NOISE_MAX_CHUNK 65535
+#define SV2_NOISE_MAX_PLAINTEXT_CHUNK (SV2_NOISE_MAX_CHUNK - SV2_AEAD_MAC_SIZE)
+
+#define SV2_NOISE_PROTOCOL_NAME "Noise_NX_Secp256k1+EllSwift_ChaChaPoly_SHA256"
+
+typedef struct {
+	unsigned char k[SV2_AEAD_KEY_SIZE];
+	uint64_t n;
+	bool has_k;
+} T_SV2_CIPHER_STATE;
+
+// Long-term responder material: the static key and the certificate the
+// authority issued for it, never the authority secret.  Fill with
+// sv2_noise_responder_keys_load(), or in tests and tools with
+// sv2_noise_responder_keys_init().  Read-only during handshakes, so a copy
+// per thread needs no locking.
+typedef struct {
+	unsigned char authority_pk[32]; // x-only, what miners configure
+
+	unsigned char static_sk[32];
+	unsigned char static_ellswift[SV2_NOISE_ELLSWIFT_SIZE];
+	unsigned char static_xonly[32];
+
+	uint32_t cert_valid_from;
+	uint32_t cert_not_valid_after;
+	unsigned char cert[SV2_NOISE_CERT_SIZE];
+} T_SV2_NOISE_RESPONDER_KEYS;
+
+// Certificate details the initiator learned during the handshake
+typedef struct {
+	uint16_t version;
+	uint32_t valid_from;
+	uint32_t not_valid_after;
+	unsigned char responder_static_xonly[32];
+	bool authenticated; // signature verified against a pinned authority key
+} T_SV2_NOISE_CERT_INFO;
+
+#define SV2_NOISE_STATE_INIT 0
+#define SV2_NOISE_STATE_ACT1_SENT 1 // initiator: waiting for act 2
+#define SV2_NOISE_STATE_TRANSPORT 2
+#define SV2_NOISE_STATE_DEAD 3
+
+typedef struct {
+	secp256k1_context *secp; // caller owned, must outlive this struct
+	bool is_initiator;
+	int state;
+	
+	// symmetric state during the handshake
+	unsigned char h[SV2_HASH_SIZE];
+	unsigned char ck[SV2_HASH_SIZE];
+	T_SV2_CIPHER_STATE hs;
+	
+	unsigned char e_sk[32];
+	unsigned char e_ellswift[SV2_NOISE_ELLSWIFT_SIZE];
+	
+	// responder only
+	const T_SV2_NOISE_RESPONDER_KEYS *keys;
+	
+	// initiator only
+	unsigned char authority_pk[32];
+	T_SV2_NOISE_CERT_INFO cert;
+	
+	// transport
+	T_SV2_CIPHER_STATE send;
+	T_SV2_CIPHER_STATE recv;
+	
+	// receive side reassembly: the header is decrypted as soon as its 22
+	// bytes arrive, then we wait for the whole encrypted payload
+	bool rx_have_header;
+	T_SV2_FRAME_HEADER rx_header;
+	unsigned char rx_header_bytes[SV2_FRAME_HEADER_SIZE];
+} T_SV2_NOISE;
+
+/////////////////////////////////
+// Responder keys and certificate
+/////////////////////////////////
+
+// Certificates issued where the authority key is kept (sv2-spec 4.8): the
+// authority signs a certificate over a server's static key there, and the
+// server holds only its static key and that certificate.  Nothing changes
+// on the wire.
+
+// A fresh secret key and its x-only public key, for an authority or for a
+// server's static key.
+int sv2_noise_keygen(secp256k1_context *secp, unsigned char sk[32], unsigned char xonly[32]);
+
+// The x-only public key of a secret key; SV2_ERR_INVALID if it is not one.
+int sv2_noise_pubkey(secp256k1_context *secp, const unsigned char sk[32], unsigned char xonly[32]);
+
+// Sign a certificate over a static x-only key with the authority's secret
+// key, valid from valid_from to not_valid_after (Unix seconds).
+int sv2_noise_cert_issue(secp256k1_context *secp, const unsigned char authority_sk[32], const unsigned char static_xonly[32], uint32_t valid_from, uint32_t not_valid_after, unsigned char cert[SV2_NOISE_CERT_SIZE]);
+
+// The check an initiator makes: a certificate of this version over
+// static_xonly, signed by authority_pk, whose window covers now within
+// SV2_NOISE_CERT_TIME_LEEWAY.  Returns SV2_OK or SV2_ERR_CERT.
+int sv2_noise_cert_verify(secp256k1_context *secp, const unsigned char authority_pk[32], const unsigned char static_xonly[32], const unsigned char cert[SV2_NOISE_CERT_SIZE], uint32_t now);
+
+// Responder keys from a static secret key and a certificate issued for it,
+// which must pass sv2_noise_cert_verify() at now (SV2_ERR_CERT otherwise).
+// The keys hold no authority secret.
+int sv2_noise_responder_keys_load(T_SV2_NOISE_RESPONDER_KEYS *keys, secp256k1_context *secp, const unsigned char authority_pk[32], const unsigned char static_sk[32], const unsigned char cert[SV2_NOISE_CERT_SIZE], uint32_t now);
+
+// For tests and tools: a new static key and a certificate over it signed
+// here with authority_sk, or with a new authority key when NULL, valid from
+// now for cert_validity_seconds.  Like noise_sv2's Responder::new, the
+// server signs its own certificate, which a gateway never does; the
+// authority secret is not kept.
+int sv2_noise_responder_keys_init(T_SV2_NOISE_RESPONDER_KEYS *keys, secp256k1_context *secp, const unsigned char *authority_sk, uint32_t cert_validity_seconds, uint32_t now);
+
+// Text form of the authority public key in the format SRI tools and the
+// Bitaxe UI expect: base58check of (version 0x0001 LE || x-only key) with a
+// 4 byte double-SHA256 checksum.  Buffer needs at least 64 bytes.
+int sv2_noise_authority_pk_to_base58(const unsigned char pk[32], char *out, size_t out_sz);
+int sv2_noise_authority_pk_from_base58(const char *in, unsigned char pk[32]);
+
+/////////////////////////////////
+// Handshake
+/////////////////////////////////
+
+int sv2_noise_init_responder(T_SV2_NOISE *n, secp256k1_context *secp, const T_SV2_NOISE_RESPONDER_KEYS *keys);
+
+// authority_pk is the key the responder's certificate must be signed by,
+// and is required (SV2_ERR_INVALID without one): the handshake of the spec
+// always authenticates the responder, as noise_sv2's initiator does.
+int sv2_noise_init_initiator(T_SV2_NOISE *n, secp256k1_context *secp, const unsigned char *authority_pk);
+
+// Initiator: produce act 1 (64 bytes) to send.
+int sv2_noise_initiator_act1(T_SV2_NOISE *n, unsigned char out[SV2_NOISE_ACT1_SIZE]);
+
+// Responder: consume act 1 and produce act 2 (234 bytes) to send.  On
+// success the transport keys are ready.
+int sv2_noise_responder_act2(T_SV2_NOISE *n, const unsigned char in[SV2_NOISE_ACT1_SIZE], unsigned char out[SV2_NOISE_ACT2_SIZE], uint32_t now);
+
+// Initiator: consume act 2.  On success the transport keys are ready and
+// n->cert describes the responder's certificate.  SV2_ERR_CERT means the
+// responder could not be authenticated with the pinned authority key.
+int sv2_noise_initiator_act2(T_SV2_NOISE *n, const unsigned char in[SV2_NOISE_ACT2_SIZE], uint32_t now);
+
+static inline bool sv2_noise_is_transport(const T_SV2_NOISE *n) {
+	return n->state == SV2_NOISE_STATE_TRANSPORT;
+}
+
+// Wipe every secret.  Safe to call in any state, including on a struct
+// that was never initialised.
+void sv2_noise_clear(T_SV2_NOISE *n);
+
+/////////////////////////////////
+// Transport
+/////////////////////////////////
+
+// Bytes on the wire for a plaintext frame of frame_len bytes (header
+// included), or 0 when frame_len is smaller than a header.
+uint32_t sv2_noise_encrypted_frame_size(uint32_t frame_len);
+
+// Bytes of ciphertext that follow an encrypted header whose msg_length is
+// payload_len.
+uint32_t sv2_noise_encrypted_payload_size(uint32_t payload_len);
+
+// Encrypt a complete plaintext frame (as produced by the message encoders)
+// into out.  Returns the number of bytes written or a negative error.
+int sv2_noise_encrypt_frame(T_SV2_NOISE *n, const unsigned char *frame, uint32_t frame_len, unsigned char *out, uint32_t out_cap);
+
+// Incremental decryption from a byte stream.  Feed whatever has been
+// received so far; the function returns:
+//
+//   SV2_OK          one plaintext frame (header + payload) is in out,
+//                   *out_len bytes long, and *consumed input bytes are done
+//   SV2_NEED_MORE   more input is required; *consumed bytes are done with
+//                   and must be dropped from the caller's buffer (the
+//                   decrypted header is kept in n until the payload arrives)
+//   < 0             fatal, close the connection
+//
+// out_cap bounds the plaintext frame; a header announcing a larger payload
+// is rejected with SV2_ERR_OVERFLOW before any of it is read, which is how
+// a caller enforces its own maximum message size.
+int sv2_noise_read_frame(T_SV2_NOISE *n, const unsigned char *in, uint32_t in_len, unsigned char *out, uint32_t out_cap, uint32_t *out_len, uint32_t *consumed);
+
+/////////////////////////////////
+// Whole messages
+/////////////////////////////////
+
+// For a caller that deals in messages: a record goes in and comes out,
+// and the frame in between is this layer's business.
+
+// Encode m (sv2_msg_encode_frame()) and encrypt it into out, ready to
+// send.  frame is scratch for the plaintext frame.  Returns the number of
+// bytes written or a negative error.  A message that does not fit in frame
+// or in out is SV2_ERR_OVERFLOW before anything is encrypted, so the
+// session is as it was and out_cap can be the room a write buffer has left.
+int sv2_noise_write_message(T_SV2_NOISE *n, const T_SV2_MESSAGE *m, unsigned char *frame, uint32_t frame_cap, unsigned char *out, uint32_t out_cap);
+
+// The next message of a byte stream.  Feed whatever has been received:
+//
+//   SV2_OK               *m is the next message.  Its byte fields point
+//                        into frame, where the plaintext frame was put, and
+//                        are valid until the next call on n
+//   SV2_NEED_MORE        more input is required
+//   SV2_ERR_UNSUPPORTED  a whole frame of an extension, or of a message
+//                        type, that has no record here: the caller decides
+//                        whether to ignore it, and the session goes on
+//   other < 0            with sv2_noise_is_transport() still true, a whole
+//                        frame whose message does not decode; otherwise the
+//                        session is over, close the connection
+//
+// *consumed input bytes are done with on every return and must be dropped
+// from the caller's buffer.  frame_cap bounds the plaintext frame, as
+// out_cap does for sv2_noise_read_frame().
+int sv2_noise_read_message(T_SV2_NOISE *n, const unsigned char *in, uint32_t in_len, unsigned char *frame, uint32_t frame_cap, uint32_t *consumed, T_SV2_MESSAGE *m);
+
+#endif
