@@ -36,3 +36,28 @@ jobs:
         run: |
           cmake --install build --prefix "$RUNNER_TEMP/prefix"
           PKG_CONFIG_PATH="$RUNNER_TEMP/prefix/lib/pkgconfig" pkg-config --cflags --libs libsv2
+
+  interop:
+    # libsv2 against the Stratum V2 Reference Implementation's crates, both
+    # roles and both channel types (interop/README.md)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake pkgconf libsodium-dev
+          git clone --depth 1 -b v0.7.1 https://github.com/bitcoin-core/secp256k1 /tmp/secp256k1
+          cmake -S /tmp/secp256k1 -B /tmp/secp256k1/build -DSECP256K1_ENABLE_MODULE_ELLSWIFT=ON \
+            -DSECP256K1_BUILD_TESTS=OFF -DSECP256K1_BUILD_EXHAUSTIVE_TESTS=OFF -DSECP256K1_BUILD_BENCHMARK=OFF
+          cmake --build /tmp/secp256k1/build -j"$(nproc)"
+          sudo cmake --install /tmp/secp256k1/build
+          sudo ldconfig
+      - name: Build sri_peer
+        run: cargo build --release --locked --manifest-path interop/Cargo.toml
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DLIBSV2_SRI_PEER="$PWD/interop/target/release/sri_peer"
+          cmake --build build -j"$(nproc)"
+      - name: Test
+        run: ctest --test-dir build --output-on-failure

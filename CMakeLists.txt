@@ -12,6 +12,8 @@ else()
 endif()
 
 option(LIBSV2_BUILD_TESTS "Build the unit tests" ${LIBSV2_TOP_LEVEL})
+option(LIBSV2_BUILD_TOOLS "Build the pool and miner simulators the end-to-end tests run" ${LIBSV2_TOP_LEVEL})
+set(LIBSV2_SRI_PEER "" CACHE FILEPATH "The sri_peer binary built from interop/, for the interop test against SRI's crates")
 option(LIBSV2_WERROR "Treat warnings as errors" ${LIBSV2_TOP_LEVEL})
 option(LIBSV2_INSTALL "Install the library, its headers and libsv2.pc" ${LIBSV2_TOP_LEVEL})
 option(LIBSV2_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
@@ -85,6 +87,28 @@ if(LIBSV2_BUILD_TESTS)
 	target_link_libraries(sv2_tests PRIVATE sv2)
 	target_compile_options(sv2_tests PRIVATE ${LIBSV2_WARNINGS})
 	add_test(NAME unit COMMAND sv2_tests)
+endif()
+
+# A pool and a mining device on libsv2, blocking and single connection: the
+# end-to-end tests run them against each other and against SRI's crates.
+if(LIBSV2_BUILD_TOOLS)
+	find_package(Threads REQUIRED)
+	set(LIBSV2_TOOL_HELPERS tools/sv2_tool_net.c tools/sv2_share.c tools/sv2_sha256.c)
+	add_executable(sv2_pool_sim tools/sv2_pool_sim.c ${LIBSV2_TOOL_HELPERS})
+	add_executable(sv2_miner_sim tools/sv2_miner_sim.c ${LIBSV2_TOOL_HELPERS})
+	foreach(tool sv2_pool_sim sv2_miner_sim)
+		set_target_properties(${tool} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF
+			BUILD_RPATH "${LIBSV2_SECP256K1_LIBRARY_DIRS};${LIBSV2_SODIUM_LIBRARY_DIRS}")
+		target_link_libraries(${tool} PRIVATE sv2 Threads::Threads)
+		target_compile_options(${tool} PRIVATE ${LIBSV2_WARNINGS})
+	endforeach()
+	if(LIBSV2_BUILD_TESTS)
+		add_test(NAME end_to_end COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/end_to_end.sh $<TARGET_FILE:sv2_pool_sim> $<TARGET_FILE:sv2_miner_sim>)
+		# against SRI's crates; see interop/README.md
+		if(LIBSV2_SRI_PEER)
+			add_test(NAME interop COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/interop.sh $<TARGET_FILE:sv2_pool_sim> $<TARGET_FILE:sv2_miner_sim> ${LIBSV2_SRI_PEER})
+		endif()
+	endif()
 endif()
 
 if(LIBSV2_INSTALL)

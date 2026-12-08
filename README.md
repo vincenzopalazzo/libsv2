@@ -63,6 +63,14 @@ roles, the certificates and their validity window, the key files, and the
 transport down to frames split across chunks, a byte stream fed one byte at
 a time, tampered payloads and nonce exhaustion.
 
+`tools/` has a pool and a mining device built on libsv2, `sv2_pool_sim`
+and `sv2_miner_sim`. `tests/end_to_end.sh` runs them against each other,
+and `tests/interop.sh` runs each of them against the Stratum V2 Reference
+Implementation's crates, through the `sri_peer` harness in `interop/`:
+both roles, both channel types, and a peer whose certificate the authority
+did not sign. [interop/README.md](interop/README.md) has how to build it;
+ctest runs it when CMake is given `-DLIBSV2_SRI_PEER=<path to sri_peer>`.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).

@@ -1,0 +1,25 @@
+[package]
+name = "sri_peer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Interop harness: drives the SRI reference crates against libsv2"
+license = "MIT"
+
+[dependencies]
+noise_sv2 = { git = "https://github.com/stratum-mining/stratum", rev = "d17d24b9d6bed05c5341d46cfb4d61e072a8d534", features = ["std"] }
+codec_sv2 = { git = "https://github.com/stratum-mining/stratum", rev = "d17d24b9d6bed05c5341d46cfb4d61e072a8d534", features = ["noise_sv2"] }
+framing_sv2 = { git = "https://github.com/stratum-mining/stratum", rev = "d17d24b9d6bed05c5341d46cfb4d61e072a8d534" }
+binary_sv2 = { git = "https://github.com/stratum-mining/stratum", rev = "d17d24b9d6bed05c5341d46cfb4d61e072a8d534" }
+mining_sv2 = { git = "https://github.com/stratum-mining/stratum", rev = "d17d24b9d6bed05c5341d46cfb4d61e072a8d534" }
+common_messages_sv2 = { git = "https://github.com/stratum-mining/stratum", rev = "d17d24b9d6bed05c5341d46cfb4d61e072a8d534" }
+secp256k1 = { version = "0.28", features = ["hashes", "rand-std"] }
+rand = "0.8"
+# the share search: sha2 picks the CPU's SHA extensions at run time, which
+# the gateway's difficulty-1 floor (2^32 hashes per share) needs
+sha2 = { version = "0.10", features = ["compress"] }
+bs58 = { version = "0.5", features = ["check"] }
+
+# x86 gets SHA-NI without it; on ARMv8 sha2 needs "asm" for the SHA-2 instructions
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+sha2 = { version = "0.10", features = ["compress", "asm"] }
