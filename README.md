@@ -75,4 +75,4 @@ ctest runs it when CMake is given `-DLIBSV2_SRI_PEER=<path to sri_peer>`.
 
 MIT, see [LICENSE](LICENSE).
 
-Written by Vincenzo Palazzo.
+Written by [Vincenzo Palazzo](https://github.com/vincenzopalazzo) <vincenzopalazzodev@gmail.com>.

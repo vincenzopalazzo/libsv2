@@ -5,6 +5,8 @@ edition = "2021"
 publish = false
 description = "Interop harness: drives the SRI reference crates against libsv2"
 license = "MIT"
+authors = ["Vincenzo Palazzo <vincenzopalazzodev@gmail.com>"]
+repository = "https://github.com/vincenzopalazzo/libsv2"
 
 [dependencies]
 noise_sv2 = { git = "https://github.com/stratum-mining/stratum", rev = "d17d24b9d6bed05c5341d46cfb4d61e072a8d534", features = ["std"] }
