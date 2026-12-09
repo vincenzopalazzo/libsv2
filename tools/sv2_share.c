@@ -31,6 +31,7 @@
  *
  */
 
+#include <stdio.h>
 #include <string.h>
 
 #include "sv2_codec.h"
@@ -38,7 +39,7 @@
 #include "sv2_share.h"
 #include "sv2_sha256.h"
 
-void sv2_share_sha256d(const unsigned char *in, size_t len, unsigned char out[32]) {
+static void sv2_share_sha256d(const unsigned char *in, size_t len, unsigned char out[32]) {
 	unsigned char tmp[32];
 	sv2_crypto_sha256(in, len, tmp);
 	sv2_crypto_sha256(tmp, 32, out);
@@ -112,6 +113,17 @@ void sv2_share_hex(const unsigned char *in, size_t len, char *out) {
 	out[len * 2] = 0;
 }
 
+bool sv2_share_unhex(const char *hex, unsigned char *out, size_t n) {
+	size_t i;
+	if (strlen(hex) != n * 2) return false;
+	for (i = 0; i < n; i++) {
+		unsigned int v;
+		if (sscanf(hex + i * 2, "%2x", &v) != 1) return false;
+		out[i] = (unsigned char)v;
+	}
+	return true;
+}
+
 /////////////////////////////////
 // Nonce scanning
 /////////////////////////////////
@@ -182,19 +194,14 @@ bool sv2_share_scan_selftest(void) {
 		prev[i] = (unsigned char)(i * 3 + 1);
 		root[i] = (unsigned char)(0xA0 - i);
 	}
-	// an all-ones target accepts every hash, so the scan must stop at the
-	// first nonce with 32 leading zero bits... which is too rare to test.
-	// Instead compare the hash the scan reports against the reference for
-	// a target that only the scan's own hash can satisfy.
-	for (i = 0; i < 8; i++) {
-		uint32_t start = i * 7919u;
-		sv2_share_header_hash(0x20000000, prev, root, 1700000000, 0x1d00ffff, start, want);
-		// force the scan to report this exact nonce: target = its own hash,
-		// and make the top-word check pass by only running when it does
-		if (sv2_get_u32(want + 28) != 0) continue;
-		memcpy(target, want, 32);
-		r = sv2_share_scan(0x20000000, prev, root, 1700000000, 0x1d00ffff, start, 1, target, &nonce, got, NULL);
-		if (r != 1 || nonce != start || memcmp(got, want, 32) != 0) return false;
+	// an all-ones target accepts every hash, so a scan of one nonce reports
+	// the hash of exactly that header: the scan's hash path against the
+	// reference, on ordinary inputs
+	memset(target, 0xFF, 32);
+	for (i = 0; i < 64; i++) {
+		sv2_share_header_hash(0x20000000, prev, root, 1700000000 + i, 0x1d00ffff, i * 65537u, want);
+		r = sv2_share_scan(0x20000000, prev, root, 1700000000 + i, 0x1d00ffff, i * 65537u, 1, target, &nonce, got, NULL);
+		if (r != 1 || nonce != i * 65537u || memcmp(got, want, 32) != 0) return false;
 	}
 	// the scan must find the first nonce whose reference hash meets an easy
 	// target, and report the same hash
@@ -211,37 +218,6 @@ bool sv2_share_scan_selftest(void) {
 		if (n == 1000000) return false;
 		r = sv2_share_scan(0x20000000, prev, root, 1700000000, 0x1d00ffff, 0, 1000000, easy, &nonce, got, NULL);
 		if (r != 1 || nonce != n || memcmp(got, want, 32) != 0) return false;
-	}
-	// full comparison of the two hash paths on ordinary inputs, via the
-	// portable state export: hash the same header both ways
-	for (i = 0; i < 64; i++) {
-		unsigned char header[80];
-		uint32_t st[8];
-		unsigned char blk[64], mid[32];
-		sv2_put_u32(header, 0x20000000);
-		memcpy(header + 4, prev, 32);
-		memcpy(header + 36, root, 32);
-		sv2_put_u32(header + 68, 1700000000 + i);
-		sv2_put_u32(header + 72, 0x1d00ffff);
-		sv2_put_u32(header + 76, i * 65537u);
-		sv2_share_header_hash(0x20000000, prev, root, 1700000000 + i, 0x1d00ffff, i * 65537u, want);
-		sv2_sha256_init(st);
-		sv2_sha256_transform(st, header);
-		memset(blk, 0, sizeof(blk));
-		memcpy(blk, header + 64, 16);
-		blk[16] = 0x80;
-		blk[62] = 0x02;
-		blk[63] = 0x80;
-		sv2_sha256_transform(st, blk);
-		sv2_sha256_state_to_bytes(st, mid);
-		memset(blk, 0, sizeof(blk));
-		memcpy(blk, mid, 32);
-		blk[32] = 0x80;
-		blk[62] = 0x01;
-		sv2_sha256_init(st);
-		sv2_sha256_transform(st, blk);
-		sv2_sha256_state_to_bytes(st, got);
-		if (memcmp(got, want, 32) != 0) return false;
 	}
 	return true;
 }

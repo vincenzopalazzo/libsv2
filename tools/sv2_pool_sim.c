@@ -74,7 +74,6 @@ typedef struct {
 	bool setup_done;
 	bool channel_open;
 	bool extended;
-	uint32_t setup_flags;
 	unsigned char extranonce_prefix[EXTRANONCE_PREFIX_LEN];
 	uint16_t extranonce_size;
 	unsigned char target[32];
@@ -83,9 +82,7 @@ typedef struct {
 	uint32_t min_ntime;
 	T_JOB jobs[MAX_JOBS];
 	uint32_t next_job_id;
-	uint32_t expected_seq;
 	uint32_t accepted;
-	uint32_t rejected;
 	char user[256];
 	// recent share fingerprints for duplicate detection
 	unsigned char recent[64][32];
@@ -96,36 +93,16 @@ static unsigned int opt_diff_shift = 12;
 static bool opt_once = false;
 static bool opt_reject_all = false;
 
-static void fill_random(unsigned char *p, size_t n) {
-	sv2_crypto_random(p, n);
-}
-
-static int send_msg(T_SV2_TOOL_CONN *c, int len, const char *what) {
-	int r;
-	if (len < 0) {
-		sv2_tool_log("encode %s failed: %d", what, len);
-		return len;
-	}
-	r = sv2_tool_send_frame(c, c->tx + sizeof(c->tx) / 2, (uint32_t)len);
-	if (r != SV2_OK) sv2_tool_log("send %s failed: %d", what, r);
-	return r;
-}
-
-// Encoders write into the upper half of the tx buffer; the lower half is
-// the encrypted output.  Keeps every message off the stack.
-#define ENC_BUF(c) ((c)->tx + sizeof((c)->tx) / 2)
-#define ENC_CAP(c) ((uint32_t)(sizeof((c)->tx) / 2))
-
 static void new_job(T_CLIENT *cl, T_JOB *job) {
 	memset(job, 0, sizeof(*job));
 	job->job_id = cl->next_job_id++;
 	job->version = 0x20000000;
 	// A plausible looking coinbase: version, one input, prevout, a script
 	// that leaves room for the extranonce, then outputs in the suffix.
-	fill_random(job->prefix, sizeof(job->prefix));
-	fill_random(job->suffix, sizeof(job->suffix));
+	sv2_crypto_random(job->prefix, sizeof(job->prefix));
+	sv2_crypto_random(job->suffix, sizeof(job->suffix));
 	job->merkle_path_count = 3;
-	fill_random(job->merkle_path, sizeof(job->merkle_path));
+	sv2_crypto_random(job->merkle_path, sizeof(job->merkle_path));
 }
 
 static int send_job_and_prev_hash(T_SV2_TOOL_CONN *c, T_CLIENT *cl) {
@@ -147,7 +124,7 @@ static int send_job_and_prev_hash(T_SV2_TOOL_CONN *c, T_CLIENT *cl) {
 		m.coinbase_tx_prefix = sv2_bytes(job->prefix, sizeof(job->prefix));
 		m.coinbase_tx_suffix = sv2_bytes(job->suffix, sizeof(job->suffix));
 		len = sv2_msg_new_extended_mining_job_encode(ENC_BUF(c), ENC_CAP(c), &m);
-		r = send_msg(c, len, "NewExtendedMiningJob");
+		r = sv2_tool_send_msg(c, len, "NewExtendedMiningJob");
 	} else {
 		// Standard channel: the pool fixes the whole extranonce (the prefix
 		// is all of it) and sends the merkle root it computed.
@@ -159,13 +136,13 @@ static int send_job_and_prev_hash(T_SV2_TOOL_CONN *c, T_CLIENT *cl) {
 		m.version = job->version;
 		sv2_share_merkle_root(sv2_bytes(job->prefix, sizeof(job->prefix)), sv2_bytes(cl->extranonce_prefix, EXTRANONCE_PREFIX_LEN), sv2_bytes(NULL, 0), sv2_bytes(job->suffix, sizeof(job->suffix)), job->merkle_path, job->merkle_path_count, m.merkle_root);
 		len = sv2_msg_new_mining_job_encode(ENC_BUF(c), ENC_CAP(c), &m);
-		r = send_msg(c, len, "NewMiningJob");
+		r = sv2_tool_send_msg(c, len, "NewMiningJob");
 	}
 	if (r != SV2_OK) return r;
 	
 	{
 		T_SV2_MSG_SET_NEW_PREV_HASH m;
-		fill_random(cl->prev_hash, 32);
+		sv2_crypto_random(cl->prev_hash, 32);
 		cl->nbits = 0x1d00ffff;
 		cl->min_ntime = sv2_tool_now();
 		m.channel_id = CHANNEL_ID;
@@ -174,7 +151,7 @@ static int send_job_and_prev_hash(T_SV2_TOOL_CONN *c, T_CLIENT *cl) {
 		m.min_ntime = cl->min_ntime;
 		m.nbits = cl->nbits;
 		len = sv2_msg_set_new_prev_hash_encode(ENC_BUF(c), ENC_CAP(c), &m);
-		r = send_msg(c, len, "SetNewPrevHash");
+		r = sv2_tool_send_msg(c, len, "SetNewPrevHash");
 		if (r != SV2_OK) return r;
 	}
 	{
@@ -200,7 +177,7 @@ static int reply_share_error(T_SV2_TOOL_CONN *c, uint32_t seq, const char *code)
 	e.sequence_number = seq;
 	e.error_code = sv2_str(code);
 	sv2_tool_log("rejected share seq %u: %s", seq, code);
-	return send_msg(c, sv2_msg_submit_shares_error_encode(ENC_BUF(c), ENC_CAP(c), &e), "SubmitSharesError");
+	return sv2_tool_send_msg(c, sv2_msg_submit_shares_error_encode(ENC_BUF(c), ENC_CAP(c), &e), "SubmitSharesError");
 }
 
 static int handle_share(T_SV2_TOOL_CONN *c, T_CLIENT *cl, uint32_t seq, uint32_t job_id, uint32_t nonce, uint32_t ntime, uint32_t version, T_SV2_BYTES extranonce) {
@@ -238,33 +215,28 @@ static int handle_share(T_SV2_TOOL_CONN *c, T_CLIENT *cl, uint32_t seq, uint32_t
 		s.new_submits_accepted_count = 1;
 		s.new_shares_sum = 1;
 		sv2_tool_log("accepted share %u (seq %u job %u nonce %08x)", cl->accepted, seq, job_id, nonce);
-		return send_msg(c, sv2_msg_submit_shares_success_encode(ENC_BUF(c), ENC_CAP(c), &s), "SubmitSharesSuccess");
+		return sv2_tool_send_msg(c, sv2_msg_submit_shares_success_encode(ENC_BUF(c), ENC_CAP(c), &s), "SubmitSharesSuccess");
 	}
+}
+
+static int reply_open_error(T_SV2_TOOL_CONN *c, uint32_t request_id, const char *code) {
+	T_SV2_MSG_OPEN_MINING_CHANNEL_ERROR e = { request_id, sv2_str(code) };
+	return sv2_tool_send_msg(c, sv2_msg_open_mining_channel_error_encode(ENC_BUF(c), ENC_CAP(c), &e), "OpenMiningChannelError");
 }
 
 static int open_channel(T_SV2_TOOL_CONN *c, T_CLIENT *cl, uint32_t request_id, T_SV2_BYTES user, uint16_t min_extranonce_size, bool extended) {
 	int len;
 	
-	if (cl->channel_open) {
-		T_SV2_MSG_OPEN_MINING_CHANNEL_ERROR e = { request_id, sv2_str("only-one-channel") };
-		return send_msg(c, sv2_msg_open_mining_channel_error_encode(ENC_BUF(c), ENC_CAP(c), &e), "OpenMiningChannelError");
-	}
-	if (!sv2_str_copy(cl->user, sizeof(cl->user), user) || !cl->user[0]) {
-		T_SV2_MSG_OPEN_MINING_CHANNEL_ERROR e = { request_id, sv2_str(SV2_ERROR_UNKNOWN_USER) };
-		return send_msg(c, sv2_msg_open_mining_channel_error_encode(ENC_BUF(c), ENC_CAP(c), &e), "OpenMiningChannelError");
-	}
+	if (cl->channel_open) return reply_open_error(c, request_id, "only-one-channel");
+	if (!sv2_str_copy(cl->user, sizeof(cl->user), user) || !cl->user[0]) return reply_open_error(c, request_id, SV2_ERROR_UNKNOWN_USER);
 	
 	cl->extended = extended;
 	cl->extranonce_size = POOL_EXTRANONCE_SIZE;
 	if (extended && min_extranonce_size > cl->extranonce_size) cl->extranonce_size = min_extranonce_size;
-	if (extended && EXTRANONCE_PREFIX_LEN + cl->extranonce_size > SV2_EXTRANONCE_MAX) {
-		T_SV2_MSG_OPEN_MINING_CHANNEL_ERROR e = { request_id, sv2_str("extranonce-too-large") };
-		return send_msg(c, sv2_msg_open_mining_channel_error_encode(ENC_BUF(c), ENC_CAP(c), &e), "OpenMiningChannelError");
-	}
-	fill_random(cl->extranonce_prefix, EXTRANONCE_PREFIX_LEN);
+	if (extended && EXTRANONCE_PREFIX_LEN + cl->extranonce_size > SV2_EXTRANONCE_MAX) return reply_open_error(c, request_id, "extranonce-too-large");
+	sv2_crypto_random(cl->extranonce_prefix, EXTRANONCE_PREFIX_LEN);
 	sv2_share_target_from_shift(opt_diff_shift, cl->target);
 	cl->channel_open = true;
-	cl->expected_seq = 0;
 	
 	if (extended) {
 		T_SV2_MSG_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS s;
@@ -275,7 +247,7 @@ static int open_channel(T_SV2_TOOL_CONN *c, T_CLIENT *cl, uint32_t request_id, T
 		s.extranonce_prefix = sv2_bytes(cl->extranonce_prefix, EXTRANONCE_PREFIX_LEN);
 		s.group_channel_id = 0;
 		len = sv2_msg_open_extended_mining_channel_success_encode(ENC_BUF(c), ENC_CAP(c), &s);
-		if (send_msg(c, len, "OpenExtendedMiningChannelSuccess") != SV2_OK) return -1;
+		if (sv2_tool_send_msg(c, len, "OpenExtendedMiningChannelSuccess") != SV2_OK) return -1;
 	} else {
 		T_SV2_MSG_OPEN_STANDARD_MINING_CHANNEL_SUCCESS s;
 		s.request_id = request_id;
@@ -284,10 +256,17 @@ static int open_channel(T_SV2_TOOL_CONN *c, T_CLIENT *cl, uint32_t request_id, T
 		s.extranonce_prefix = sv2_bytes(cl->extranonce_prefix, EXTRANONCE_PREFIX_LEN);
 		s.group_channel_id = 0;
 		len = sv2_msg_open_standard_mining_channel_success_encode(ENC_BUF(c), ENC_CAP(c), &s);
-		if (send_msg(c, len, "OpenStandardMiningChannelSuccess") != SV2_OK) return -1;
+		if (sv2_tool_send_msg(c, len, "OpenStandardMiningChannelSuccess") != SV2_OK) return -1;
 	}
 	sv2_tool_log("opened %s channel for %s", extended ? "extended" : "standard", cl->user);
 	return send_job_and_prev_hash(c, cl);
+}
+
+// SetupConnection.Error, and the code that closes the connection after it
+static int reply_setup_error(T_SV2_TOOL_CONN *c, const char *code) {
+	T_SV2_MSG_SETUP_CONNECTION_ERROR e = { 0, sv2_str(code) };
+	sv2_tool_send_msg(c, sv2_msg_setup_connection_error_encode(ENC_BUF(c), ENC_CAP(c), &e), "SetupConnectionError");
+	return SV2_ERR_INVALID;
 }
 
 // Returns SV2_OK to keep going, anything else closes the connection
@@ -320,21 +299,12 @@ static int handle_frame(T_SV2_TOOL_CONN *c, T_CLIENT *cl, const unsigned char *f
 			sv2_str_copy(vendor, sizeof(vendor), m.vendor);
 			sv2_str_copy(firmware, sizeof(firmware), m.firmware);
 			sv2_tool_log("SetupConnection protocol=%u versions=%u..%u flags=0x%x vendor=\"%s\" firmware=\"%s\"", m.protocol, m.min_version, m.max_version, m.flags, vendor, firmware);
-			if (m.protocol != SV2_PROTOCOL_MINING) {
-				T_SV2_MSG_SETUP_CONNECTION_ERROR e = { 0, sv2_str(SV2_ERROR_UNSUPPORTED_PROTOCOL) };
-				send_msg(c, sv2_msg_setup_connection_error_encode(ENC_BUF(c), ENC_CAP(c), &e), "SetupConnectionError");
-				return SV2_ERR_INVALID;
-			}
-			if (m.min_version > SV2_PROTOCOL_VERSION || m.max_version < SV2_PROTOCOL_VERSION) {
-				T_SV2_MSG_SETUP_CONNECTION_ERROR e = { 0, sv2_str(SV2_ERROR_PROTOCOL_VERSION_MISMATCH) };
-				send_msg(c, sv2_msg_setup_connection_error_encode(ENC_BUF(c), ENC_CAP(c), &e), "SetupConnectionError");
-				return SV2_ERR_INVALID;
-			}
-			cl->setup_flags = m.flags;
+			if (m.protocol != SV2_PROTOCOL_MINING) return reply_setup_error(c, SV2_ERROR_UNSUPPORTED_PROTOCOL);
+			if (m.min_version > SV2_PROTOCOL_VERSION || m.max_version < SV2_PROTOCOL_VERSION) return reply_setup_error(c, SV2_ERROR_PROTOCOL_VERSION_MISMATCH);
 			cl->setup_done = true;
 			{
 				T_SV2_MSG_SETUP_CONNECTION_SUCCESS s = { SV2_PROTOCOL_VERSION, 0 };
-				return send_msg(c, sv2_msg_setup_connection_success_encode(ENC_BUF(c), ENC_CAP(c), &s), "SetupConnectionSuccess");
+				return sv2_tool_send_msg(c, sv2_msg_setup_connection_success_encode(ENC_BUF(c), ENC_CAP(c), &s), "SetupConnectionSuccess");
 			}
 		}
 		case SV2_MSG_OPEN_STANDARD_MINING_CHANNEL: {
@@ -368,7 +338,7 @@ static int handle_frame(T_SV2_TOOL_CONN *c, T_CLIENT *cl, const unsigned char *f
 			sv2_tool_log("UpdateChannel hashrate=%g", (double)m.nominal_hash_rate);
 			t.channel_id = CHANNEL_ID;
 			memcpy(t.maximum_target, cl->target, 32);
-			return send_msg(c, sv2_msg_set_target_encode(ENC_BUF(c), ENC_CAP(c), &t), "SetTarget");
+			return sv2_tool_send_msg(c, sv2_msg_set_target_encode(ENC_BUF(c), ENC_CAP(c), &t), "SetTarget");
 		}
 		case SV2_MSG_CLOSE_CHANNEL: {
 			T_SV2_MSG_CLOSE_CHANNEL m;
@@ -415,17 +385,6 @@ static void serve_client(T_SV2_TOOL_CONN *c, secp256k1_context *secp, const T_SV
 	sv2_noise_clear(&c->noise);
 }
 
-static int hex_to_bytes(const char *hex, unsigned char *out, size_t n) {
-	size_t i;
-	if (strlen(hex) != n * 2) return -1;
-	for (i = 0; i < n; i++) {
-		unsigned int v;
-		if (sscanf(hex + i * 2, "%2x", &v) != 1) return -1;
-		out[i] = (unsigned char)v;
-	}
-	return 0;
-}
-
 static void usage(void) {
 	fprintf(stderr,
 		"usage: sv2_pool_sim [--addr A] [--port P] [--authority-sk HEX] [--diff-shift N] [--once] [--reject-all]\n"
@@ -462,7 +421,7 @@ int main(int argc, char **argv) {
 		switch (ch) {
 			case 'a': addr = optarg; break;
 			case 'p': port = (uint16_t)atoi(optarg); break;
-			case 'k': if (hex_to_bytes(optarg, authority_sk, 32) != 0) { usage(); return 2; } have_sk = true; break;
+			case 'k': if (!sv2_share_unhex(optarg, authority_sk, 32)) { usage(); return 2; } have_sk = true; break;
 			case 'd': opt_diff_shift = (unsigned int)atoi(optarg); break;
 			case 'o': opt_once = true; break;
 			case 'r': opt_reject_all = true; break;
@@ -472,15 +431,8 @@ int main(int argc, char **argv) {
 	
 	signal(SIGPIPE, SIG_IGN);
 	if (sv2_crypto_init() != SV2_OK) return 1;
-	secp = secp256k1_context_create(SECP256K1_CONTEXT_NONE);
-	{
-		unsigned char seed[32];
-		sv2_crypto_random(seed, sizeof(seed));
-		if (!secp256k1_context_randomize(secp, seed)) {
-			sv2_tool_log("context randomize failed");
-			return 1;
-		}
-	}
+	secp = sv2_tool_secp_context();
+	if (!secp) return 1;
 	// a test pool signs its own certificate, valid until 2106 like the
 	// development credentials of SRI's examples
 	if (sv2_noise_responder_keys_init(&keys, secp, have_sk ? authority_sk : NULL, UINT32_MAX, sv2_tool_now()) != SV2_OK) {

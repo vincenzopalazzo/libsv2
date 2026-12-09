@@ -41,8 +41,6 @@
 // SHA256d outputs exactly as they sit in the 80 byte block header; targets
 // and hashes compare as little endian 256 bit integers.
 
-void sv2_share_sha256d(const unsigned char *in, size_t len, unsigned char out[32]);
-
 // Merkle root for a coinbase assembled from the extended job parts:
 //   coinbase = prefix || extranonce_prefix || extranonce || suffix
 int sv2_share_merkle_root(T_SV2_BYTES prefix, T_SV2_BYTES extranonce_prefix, T_SV2_BYTES extranonce, T_SV2_BYTES suffix, const unsigned char *merkle_path, uint8_t merkle_path_count, unsigned char root[32]);
@@ -58,6 +56,8 @@ bool sv2_share_meets_target(const unsigned char hash[32], const unsigned char ta
 void sv2_share_target_from_shift(unsigned int shift, unsigned char target[32]);
 
 void sv2_share_hex(const unsigned char *in, size_t len, char *out);
+// The other way: exactly 2 * n hex digits into out, false for anything else
+bool sv2_share_unhex(const char *hex, unsigned char *out, size_t n);
 
 // Scan nonce_count nonces from nonce_start for a header hash at or below
 // target, keeping the midstate of the constant first 64 bytes.  Returns 1

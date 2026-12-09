@@ -45,6 +45,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "sv2_crypto.h"
 #include "sv2_tool_net.h"
 
 uint32_t sv2_tool_now(void) {
@@ -65,6 +66,18 @@ void sv2_tool_log(const char *fmt, ...) {
 	va_end(ap);
 	fputc('\n', stdout);
 	fflush(stdout);
+}
+
+secp256k1_context *sv2_tool_secp_context(void) {
+	secp256k1_context *secp = secp256k1_context_create(SECP256K1_CONTEXT_NONE);
+	unsigned char seed[32];
+	sv2_crypto_random(seed, sizeof(seed));
+	if (!secp256k1_context_randomize(secp, seed)) {
+		sv2_tool_log("context randomize failed");
+		secp256k1_context_destroy(secp);
+		return NULL;
+	}
+	return secp;
 }
 
 int sv2_tool_listen(const char *addr, uint16_t port) {
@@ -121,7 +134,7 @@ int sv2_tool_connect(const char *host, uint16_t port) {
 	return fd;
 }
 
-int sv2_tool_read_exact(int fd, unsigned char *buf, size_t len) {
+static int sv2_tool_read_exact(int fd, unsigned char *buf, size_t len) {
 	size_t got = 0;
 	while (got < len) {
 		ssize_t n = read(fd, buf + got, len - got);
@@ -135,7 +148,7 @@ int sv2_tool_read_exact(int fd, unsigned char *buf, size_t len) {
 	return SV2_OK;
 }
 
-int sv2_tool_write_all(int fd, const unsigned char *buf, size_t len) {
+static int sv2_tool_write_all(int fd, const unsigned char *buf, size_t len) {
 	size_t sent = 0;
 	while (sent < len) {
 		ssize_t n = write(fd, buf + sent, len - sent);
@@ -188,6 +201,17 @@ int sv2_tool_send_frame(T_SV2_TOOL_CONN *c, const unsigned char *frame, uint32_t
 	return sv2_tool_write_all(c->fd, c->tx, (size_t)n);
 }
 
+int sv2_tool_send_msg(T_SV2_TOOL_CONN *c, int len, const char *what) {
+	int r;
+	if (len < 0) {
+		sv2_tool_log("encode %s failed: %d", what, len);
+		return len;
+	}
+	r = sv2_tool_send_frame(c, ENC_BUF(c), (uint32_t)len);
+	if (r != SV2_OK) sv2_tool_log("send %s failed: %d", what, r);
+	return r;
+}
+
 void sv2_tool_cork(T_SV2_TOOL_CONN *c) {
 	c->corked = true;
 }
@@ -211,25 +235,18 @@ int sv2_tool_buffered_frame(T_SV2_TOOL_CONN *c) {
 }
 
 int sv2_tool_recv_frame(T_SV2_TOOL_CONN *c) {
-	uint32_t out_len, consumed;
 	for (;;) {
-		int r = sv2_noise_read_frame(&c->noise, c->rx, c->rx_len, c->frame, sizeof(c->frame), &out_len, &consumed);
-		if (consumed) {
-			memmove(c->rx, c->rx + consumed, c->rx_len - consumed);
-			c->rx_len -= consumed;
-		}
-		if (r == SV2_OK) return (int)out_len;
+		ssize_t n;
+		// a frame is at least its header, so its length is never SV2_NEED_MORE
+		int r = sv2_tool_buffered_frame(c);
 		if (r != SV2_NEED_MORE) return r;
-		{
-			ssize_t n;
-			if (c->rx_len >= sizeof(c->rx)) return SV2_ERR_OVERFLOW;
-			n = read(c->fd, c->rx + c->rx_len, sizeof(c->rx) - c->rx_len);
-			if (n == 0) return SV2_ERR_TRUNCATED;
-			if (n < 0) {
-				if (errno == EINTR) continue;
-				return SV2_ERR_TRUNCATED;
-			}
-			c->rx_len += (uint32_t)n;
+		if (c->rx_len >= sizeof(c->rx)) return SV2_ERR_OVERFLOW;
+		n = read(c->fd, c->rx + c->rx_len, sizeof(c->rx) - c->rx_len);
+		if (n == 0) return SV2_ERR_TRUNCATED;
+		if (n < 0) {
+			if (errno == EINTR) continue;
+			return SV2_ERR_TRUNCATED;
 		}
+		c->rx_len += (uint32_t)n;
 	}
 }

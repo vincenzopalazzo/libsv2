@@ -172,12 +172,15 @@ static int xonly_from_secret(secp256k1_context *secp, const unsigned char sk[32]
 	return ok ? SV2_OK : SV2_ERR_CRYPTO;
 }
 
-// party: 0 when sk belongs to ell_a (the initiator side), 1 for ell_b
-static int ecdh(secp256k1_context *secp, const unsigned char ell_a[64], const unsigned char ell_b[64], const unsigned char sk[32], int party, unsigned char out[32]) {
-	if (!secp256k1_ellswift_xdh(secp, out, ell_a, ell_b, sk, party, secp256k1_ellswift_xdh_hash_function_bip324, NULL)) {
-		return SV2_ERR_CRYPTO;
-	}
-	return SV2_OK;
+// One DH token of the pattern (ee, es): MixKey(ECDH), and the shared secret
+// is wiped before this returns.  party: 0 when sk belongs to ell_a (the
+// initiator side), 1 for ell_b
+static int mix_dh(T_SV2_NOISE *n, const unsigned char ell_a[64], const unsigned char ell_b[64], const unsigned char sk[32], int party) {
+	unsigned char shared[32];
+	int ok = secp256k1_ellswift_xdh(n->secp, shared, ell_a, ell_b, sk, party, secp256k1_ellswift_xdh_hash_function_bip324, NULL);
+	if (ok) mix_key(n, shared);
+	sv2_crypto_memzero(shared, sizeof(shared));
+	return ok ? SV2_OK : SV2_ERR_CRYPTO;
 }
 
 static void cert_digest(const unsigned char cert_head[10], const unsigned char static_xonly[32], unsigned char out[32]) {
@@ -318,23 +321,22 @@ void sv2_noise_clear(T_SV2_NOISE *n) {
 	n->state = SV2_NOISE_STATE_DEAD;
 }
 
+// The end of both init functions: the symmetric state, and the state the
+// handshake starts from, or the one nothing leaves
+static int handshake_start(T_SV2_NOISE *n) {
+	int r = initialize_symmetric(n);
+	n->state = (r == SV2_OK) ? SV2_NOISE_STATE_INIT : SV2_NOISE_STATE_DEAD;
+	return r;
+}
+
 int sv2_noise_init_responder(T_SV2_NOISE *n, secp256k1_context *secp, const T_SV2_NOISE_RESPONDER_KEYS *keys) {
-	int r;
 	memset(n, 0, sizeof(*n));
 	n->secp = secp;
-	n->is_initiator = false;
 	n->keys = keys;
-	r = initialize_symmetric(n);
-	if (r != SV2_OK) {
-		n->state = SV2_NOISE_STATE_DEAD;
-		return r;
-	}
-	n->state = SV2_NOISE_STATE_INIT;
-	return SV2_OK;
+	return handshake_start(n);
 }
 
 int sv2_noise_init_initiator(T_SV2_NOISE *n, secp256k1_context *secp, const unsigned char *authority_pk) {
-	int r;
 	memset(n, 0, sizeof(*n));
 	n->secp = secp;
 	n->is_initiator = true;
@@ -343,13 +345,7 @@ int sv2_noise_init_initiator(T_SV2_NOISE *n, secp256k1_context *secp, const unsi
 		return SV2_ERR_INVALID;
 	}
 	memcpy(n->authority_pk, authority_pk, 32);
-	r = initialize_symmetric(n);
-	if (r != SV2_OK) {
-		n->state = SV2_NOISE_STATE_DEAD;
-		return r;
-	}
-	n->state = SV2_NOISE_STATE_INIT;
-	return SV2_OK;
+	return handshake_start(n);
 }
 
 static void split(T_SV2_NOISE *n) {
@@ -377,7 +373,6 @@ static void split(T_SV2_NOISE *n) {
 
 int sv2_noise_initiator_act1(T_SV2_NOISE *n, unsigned char out[SV2_NOISE_ACT1_SIZE]) {
 	int r;
-	size_t empty_len = 0;
 	
 	if (!n->is_initiator || n->state != SV2_NOISE_STATE_INIT) return SV2_ERR_STATE;
 	
@@ -390,10 +385,9 @@ int sv2_noise_initiator_act1(T_SV2_NOISE *n, unsigned char out[SV2_NOISE_ACT1_SI
 	memcpy(out, n->e_ellswift, SV2_NOISE_ELLSWIFT_SIZE);
 	mix_hash(n, n->e_ellswift, SV2_NOISE_ELLSWIFT_SIZE);
 	
-	// The pattern's first message carries an empty payload, which is still
-	// run through EncryptAndHash (a bare MixHash while there is no key).
-	r = encrypt_and_hash(n, NULL, 0, out + SV2_NOISE_ELLSWIFT_SIZE, SV2_NOISE_ACT1_SIZE - SV2_NOISE_ELLSWIFT_SIZE, &empty_len);
-	if (r != SV2_OK || empty_len != 0) goto fail;
+	// The pattern's first message carries an empty payload: EncryptAndHash
+	// of nothing, which while there is no key is a bare MixHash.
+	mix_hash(n, NULL, 0);
 	
 	n->state = SV2_NOISE_STATE_ACT1_SENT;
 	return SV2_OK;
@@ -404,8 +398,6 @@ fail:
 }
 
 int sv2_noise_responder_act2(T_SV2_NOISE *n, const unsigned char in[SV2_NOISE_ACT1_SIZE], unsigned char out[SV2_NOISE_ACT2_SIZE], uint32_t now) {
-	unsigned char shared[32];
-	unsigned char empty[SV2_AEAD_MAC_SIZE];
 	size_t written = 0;
 	int r;
 	
@@ -416,10 +408,10 @@ int sv2_noise_responder_act2(T_SV2_NOISE *n, const unsigned char in[SV2_NOISE_AC
 	// verification.
 	if (now > n->keys->cert_not_valid_after) return SV2_ERR_CERT;
 	
-	// <- e (theirs), then the empty payload
+	// <- e (theirs), then the empty payload: DecryptAndHash of nothing,
+	// which while there is no key is a bare MixHash
 	mix_hash(n, in, SV2_NOISE_ELLSWIFT_SIZE);
-	r = decrypt_and_hash(n, NULL, 0, empty, sizeof(empty), &written);
-	if (r != SV2_OK) goto fail;
+	mix_hash(n, NULL, 0);
 	
 	// -> e (ours)
 	r = generate_secret_key(n->secp, n->e_sk);
@@ -430,34 +422,30 @@ int sv2_noise_responder_act2(T_SV2_NOISE *n, const unsigned char in[SV2_NOISE_AC
 	mix_hash(n, n->e_ellswift, SV2_NOISE_ELLSWIFT_SIZE);
 	
 	// ee
-	r = ecdh(n->secp, in, n->e_ellswift, n->e_sk, 1, shared);
+	r = mix_dh(n, in, n->e_ellswift, n->e_sk, 1);
 	if (r != SV2_OK) goto fail;
-	mix_key(n, shared);
 	
 	// s (encrypted)
 	r = encrypt_and_hash(n, n->keys->static_ellswift, SV2_NOISE_ELLSWIFT_SIZE, out + SV2_NOISE_ELLSWIFT_SIZE, SV2_NOISE_ACT2_SIZE - SV2_NOISE_ELLSWIFT_SIZE, &written);
 	if (r != SV2_OK) goto fail;
 	
 	// es
-	r = ecdh(n->secp, in, n->keys->static_ellswift, n->keys->static_sk, 1, shared);
+	r = mix_dh(n, in, n->keys->static_ellswift, n->keys->static_sk, 1);
 	if (r != SV2_OK) goto fail;
-	mix_key(n, shared);
 	
 	// SIGNATURE_NOISE_MESSAGE (encrypted)
 	r = encrypt_and_hash(n, n->keys->cert, SV2_NOISE_CERT_SIZE, out + SV2_NOISE_ELLSWIFT_SIZE + SV2_NOISE_ELLSWIFT_SIZE + SV2_AEAD_MAC_SIZE, SV2_NOISE_ACT2_SIZE - (SV2_NOISE_ELLSWIFT_SIZE + SV2_NOISE_ELLSWIFT_SIZE + SV2_AEAD_MAC_SIZE), &written);
 	if (r != SV2_OK) goto fail;
 	
-	sv2_crypto_memzero(shared, sizeof(shared));
 	split(n);
 	return SV2_OK;
 	
 fail:
-	sv2_crypto_memzero(shared, sizeof(shared));
 	sv2_noise_clear(n);
 	return r;
 }
 
-static bool verify_certificate(T_SV2_NOISE *n, const unsigned char cert[SV2_NOISE_CERT_SIZE], const unsigned char rs_ellswift[64], uint32_t now) {
+static int verify_certificate(T_SV2_NOISE *n, const unsigned char cert[SV2_NOISE_CERT_SIZE], const unsigned char rs_ellswift[64], uint32_t now) {
 	secp256k1_pubkey rs_pub;
 	secp256k1_xonly_pubkey rs_xonly;
 	
@@ -466,18 +454,17 @@ static bool verify_certificate(T_SV2_NOISE *n, const unsigned char cert[SV2_NOIS
 	n->cert.not_valid_after = sv2_get_u32(cert + 6);
 	n->cert.authenticated = false;
 	
-	if (!secp256k1_ellswift_decode(n->secp, &rs_pub, rs_ellswift)) return false;
-	if (!secp256k1_xonly_pubkey_from_pubkey(n->secp, &rs_xonly, NULL, &rs_pub)) return false;
+	if (!secp256k1_ellswift_decode(n->secp, &rs_pub, rs_ellswift)) return SV2_ERR_CERT;
+	if (!secp256k1_xonly_pubkey_from_pubkey(n->secp, &rs_xonly, NULL, &rs_pub)) return SV2_ERR_CERT;
 	secp256k1_xonly_pubkey_serialize(n->secp, n->cert.responder_static_xonly, &rs_xonly);
 	
-	if (sv2_noise_cert_verify(n->secp, n->authority_pk, n->cert.responder_static_xonly, cert, now) != SV2_OK) return false;
+	if (sv2_noise_cert_verify(n->secp, n->authority_pk, n->cert.responder_static_xonly, cert, now) != SV2_OK) return SV2_ERR_CERT;
 	
 	n->cert.authenticated = true;
-	return true;
+	return SV2_OK;
 }
 
 int sv2_noise_initiator_act2(T_SV2_NOISE *n, const unsigned char in[SV2_NOISE_ACT2_SIZE], uint32_t now) {
-	unsigned char shared[32];
 	unsigned char rs[SV2_NOISE_ELLSWIFT_SIZE];
 	unsigned char cert[SV2_NOISE_CERT_SIZE];
 	size_t written = 0;
@@ -492,34 +479,28 @@ int sv2_noise_initiator_act2(T_SV2_NOISE *n, const unsigned char in[SV2_NOISE_AC
 	mix_hash(n, re, SV2_NOISE_ELLSWIFT_SIZE);
 	
 	// ee
-	r = ecdh(n->secp, n->e_ellswift, re, n->e_sk, 0, shared);
+	r = mix_dh(n, n->e_ellswift, re, n->e_sk, 0);
 	if (r != SV2_OK) goto fail;
-	mix_key(n, shared);
 	
 	// s
 	r = decrypt_and_hash(n, enc_s, SV2_NOISE_ELLSWIFT_SIZE + SV2_AEAD_MAC_SIZE, rs, sizeof(rs), &written);
 	if (r != SV2_OK) goto fail;
 	
 	// es
-	r = ecdh(n->secp, n->e_ellswift, rs, n->e_sk, 0, shared);
+	r = mix_dh(n, n->e_ellswift, rs, n->e_sk, 0);
 	if (r != SV2_OK) goto fail;
-	mix_key(n, shared);
 	
 	// SIGNATURE_NOISE_MESSAGE
 	r = decrypt_and_hash(n, enc_cert, SV2_NOISE_CERT_SIZE + SV2_AEAD_MAC_SIZE, cert, sizeof(cert), &written);
 	if (r != SV2_OK) goto fail;
 	
-	if (!verify_certificate(n, cert, rs, now)) {
-		r = SV2_ERR_CERT;
-		goto fail;
-	}
+	r = verify_certificate(n, cert, rs, now);
+	if (r != SV2_OK) goto fail;
 	
-	sv2_crypto_memzero(shared, sizeof(shared));
 	split(n);
 	return SV2_OK;
 	
 fail:
-	sv2_crypto_memzero(shared, sizeof(shared));
 	sv2_noise_clear(n);
 	return r;
 }
@@ -614,8 +595,9 @@ int sv2_noise_read_frame(T_SV2_NOISE *n, const unsigned char *in, uint32_t in_le
 	}
 	
 	// Bound the frame before waiting for it so an attacker cannot make us
-	// buffer 16 MB per connection.
-	if (n->rx_header.msg_length > out_cap || SV2_FRAME_HEADER_SIZE + n->rx_header.msg_length > out_cap) {
+	// buffer 16 MB per connection.  The length is a u24, so the sum does
+	// not wrap.
+	if (SV2_FRAME_HEADER_SIZE + n->rx_header.msg_length > out_cap) {
 		r = SV2_ERR_OVERFLOW;
 		goto fail;
 	}
