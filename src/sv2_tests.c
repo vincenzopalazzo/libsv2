@@ -41,7 +41,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <time.h>
 #include <unistd.h>
 
 #include "sv2_base58.h"
@@ -227,11 +226,16 @@ static void test_frame_header(void) {
 
 // Every encoder must produce a frame whose header parses back to the
 // expected type, channel bit and length, and whose payload decodes to the
-// same fields.  Returns the payload pointer for field checks.
+// same fields.  Returns the payload pointer for field checks.  The frame
+// also goes through sv2_msg_decode_frame(), the call a server or a client
+// makes, so every message type passes its dispatch.
 static const unsigned char *check_frame(const unsigned char *buf, int len, uint8_t msg_type, uint32_t *payload_len) {
 	T_SV2_FRAME_HEADER h;
+	T_SV2_MESSAGE whole;
 	CHECK(len > 0);
 	if (len <= 0) return NULL;
+	CHECK_EQ_INT(sv2_msg_decode_frame(buf, (uint32_t)len, &whole), SV2_OK);
+	CHECK_EQ_INT(whole.msg_type, msg_type);
 	CHECK_EQ_INT(sv2_frame_header_parse(buf, (uint32_t)len, &h), SV2_OK);
 	CHECK_EQ_INT(h.msg_type, msg_type);
 	CHECK_EQ_INT(sv2_frame_extension(&h), 0);
