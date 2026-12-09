@@ -38,6 +38,17 @@ if(LIBSV2_WERROR)
 	list(APPEND LIBSV2_WARNINGS -Werror)
 endif()
 
+# C11 is the floor: the code has to build with ESP-IDF's toolchain as well
+# as with whatever DATUM Gateway builds with.  These hold for the targets of
+# this directory, the library, its tests and its tools, and for nothing of a
+# parent project.
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+add_compile_options(${LIBSV2_WARNINGS})
+# a libsecp256k1 installed in a prefix is found without LD_LIBRARY_PATH
+set(CMAKE_BUILD_RPATH "${LIBSV2_SECP256K1_LIBRARY_DIRS};${LIBSV2_SODIUM_LIBRARY_DIRS}")
+
 set(LIBSV2_HEADERS
 	src/sv2_base58.h
 	src/sv2_codec.h
@@ -61,16 +72,13 @@ add_library(sv2 STATIC
 	src/sv2_noise.c
 )
 add_library(libsv2::sv2 ALIAS sv2)
-# C11 is the floor: the code has to build with ESP-IDF's toolchain as well
-# as with whatever DATUM Gateway builds with.
-set_target_properties(sv2 PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
 target_include_directories(sv2 PUBLIC
 	$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
 	$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/libsv2>
 	${LIBSV2_SODIUM_INCLUDE_DIRS} ${LIBSV2_SECP256K1_INCLUDE_DIRS})
 target_link_directories(sv2 PUBLIC ${LIBSV2_SODIUM_LIBRARY_DIRS} ${LIBSV2_SECP256K1_LIBRARY_DIRS})
 target_link_libraries(sv2 PUBLIC ${LIBSV2_SODIUM_LIBRARIES} ${LIBSV2_SECP256K1_LIBRARIES})
-target_compile_options(sv2 PRIVATE ${LIBSV2_WARNINGS} ${LIBSV2_SODIUM_CFLAGS_OTHER} ${LIBSV2_SECP256K1_CFLAGS_OTHER})
+target_compile_options(sv2 PRIVATE ${LIBSV2_SODIUM_CFLAGS_OTHER} ${LIBSV2_SECP256K1_CFLAGS_OTHER})
 
 if(LIBSV2_SANITIZE)
 	set(LIBSV2_SAN_FLAGS -fsanitize=address,undefined -fno-omit-frame-pointer)
@@ -81,11 +89,7 @@ endif()
 if(LIBSV2_BUILD_TESTS)
 	enable_testing()
 	add_executable(sv2_tests src/sv2_tests.c)
-	set_target_properties(sv2_tests PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF
-		# a libsecp256k1 installed in a prefix is found without LD_LIBRARY_PATH
-		BUILD_RPATH "${LIBSV2_SECP256K1_LIBRARY_DIRS};${LIBSV2_SODIUM_LIBRARY_DIRS}")
 	target_link_libraries(sv2_tests PRIVATE sv2)
-	target_compile_options(sv2_tests PRIVATE ${LIBSV2_WARNINGS})
 	add_test(NAME unit COMMAND sv2_tests)
 endif()
 
@@ -97,10 +101,7 @@ if(LIBSV2_BUILD_TOOLS)
 	add_executable(sv2_pool_sim tools/sv2_pool_sim.c ${LIBSV2_TOOL_HELPERS})
 	add_executable(sv2_miner_sim tools/sv2_miner_sim.c ${LIBSV2_TOOL_HELPERS})
 	foreach(tool sv2_pool_sim sv2_miner_sim)
-		set_target_properties(${tool} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF
-			BUILD_RPATH "${LIBSV2_SECP256K1_LIBRARY_DIRS};${LIBSV2_SODIUM_LIBRARY_DIRS}")
 		target_link_libraries(${tool} PRIVATE sv2 Threads::Threads)
-		target_compile_options(${tool} PRIVATE ${LIBSV2_WARNINGS})
 	endforeach()
 	if(LIBSV2_BUILD_TESTS)
 		add_test(NAME end_to_end COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/end_to_end.sh $<TARGET_FILE:sv2_pool_sim> $<TARGET_FILE:sv2_miner_sim>)
