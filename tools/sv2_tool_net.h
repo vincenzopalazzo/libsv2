@@ -60,8 +60,6 @@ int sv2_tool_connect(const char *host, uint16_t port);
 // When set, sv2_tool_connect() asks for this receive buffer size before
 // connecting, so the peer's sends back up once the tool stops reading.
 extern int sv2_tool_connect_rcvbuf;
-int sv2_tool_read_exact(int fd, unsigned char *buf, size_t len);
-int sv2_tool_write_all(int fd, const unsigned char *buf, size_t len);
 
 // Run the handshake over conn->fd.  The noise struct must already be
 // initialised for the right role.
@@ -70,6 +68,14 @@ int sv2_tool_handshake_initiator(T_SV2_TOOL_CONN *c, uint32_t now);
 
 // Encrypt and send one plaintext frame
 int sv2_tool_send_frame(T_SV2_TOOL_CONN *c, const unsigned char *frame, uint32_t len);
+// Encoders write into the upper half of the tx buffer; the lower half is
+// the encrypted output.  Keeps every message off the stack.
+#define ENC_BUF(c) ((c)->tx + sizeof((c)->tx) / 2)
+#define ENC_CAP(c) ((uint32_t)(sizeof((c)->tx) / 2))
+// Send the message an encoder left in ENC_BUF(c).  len is what the encoder
+// returned: a negative one is logged under the message's name and
+// returned, and so is a send that fails.
+int sv2_tool_send_msg(T_SV2_TOOL_CONN *c, int len, const char *what);
 // Between these, sv2_tool_send_frame() queues frames and sv2_tool_uncork()
 // writes them in one write(): what a proxy's burst of channel opens looks
 // like to the server, one read with all of them in it.  A frame that does
@@ -86,6 +92,10 @@ int sv2_tool_recv_frame(T_SV2_TOOL_CONN *c);
 // caller that polls the socket must drain these first, since poll() does
 // not see bytes that were read with an earlier frame.
 int sv2_tool_buffered_frame(T_SV2_TOOL_CONN *c);
+
+// A randomized libsecp256k1 context for the process; NULL, logged, if
+// there is none to be had
+secp256k1_context *sv2_tool_secp_context(void);
 
 uint32_t sv2_tool_now(void);
 void sv2_tool_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

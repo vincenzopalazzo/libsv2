@@ -32,7 +32,6 @@
  */
 
 #include <stdbool.h>
-#include <string.h>
 
 #include "sv2_sha256.h"
 
