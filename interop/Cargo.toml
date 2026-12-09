@@ -11,7 +11,6 @@ repository = "https://github.com/vincenzopalazzo/libsv2"
 [dependencies]
 noise_sv2 = { git = "https://github.com/stratum-mining/stratum", rev = "d17d24b9d6bed05c5341d46cfb4d61e072a8d534", features = ["std"] }
 codec_sv2 = { git = "https://github.com/stratum-mining/stratum", rev = "d17d24b9d6bed05c5341d46cfb4d61e072a8d534", features = ["noise_sv2"] }
-framing_sv2 = { git = "https://github.com/stratum-mining/stratum", rev = "d17d24b9d6bed05c5341d46cfb4d61e072a8d534" }
 binary_sv2 = { git = "https://github.com/stratum-mining/stratum", rev = "d17d24b9d6bed05c5341d46cfb4d61e072a8d534" }
 mining_sv2 = { git = "https://github.com/stratum-mining/stratum", rev = "d17d24b9d6bed05c5341d46cfb4d61e072a8d534" }
 common_messages_sv2 = { git = "https://github.com/stratum-mining/stratum", rev = "d17d24b9d6bed05c5341d46cfb4d61e072a8d534" }

@@ -22,7 +22,7 @@ use binary_sv2::{from_bytes, Str0255, B032, U256};
 use common_messages_sv2::*;
 use mining_sv2::*;
 
-use super::{handshake, meets_target, merkle_root, mine, to_hex, Link, Work};
+use super::{coinbase_root, handshake, meets_target, mine, to_hex, Link, Work};
 
 const REQUIRES_STANDARD_JOBS: u32 = 1 << 0;
 const REQUIRES_WORK_SELECTION: u32 = 1 << 1;
@@ -645,11 +645,7 @@ fn grind(c: &mut Conn, w: &mut Watch, standard: bool) -> (Opened, Work, Vec<u8>,
         let root = if standard {
             job.merkle_root_std
         } else {
-            let mut cb = job.prefix.clone();
-            cb.extend_from_slice(&o.prefix);
-            cb.extend_from_slice(&extranonce);
-            cb.extend_from_slice(&job.suffix);
-            merkle_root(&cb, &job.path)
+            coinbase_root(&job.prefix, &o.prefix, &extranonce, &job.suffix, &job.path)
         };
         work.quiet = true;
         // version bits are rolled on both kinds: the connection asked for

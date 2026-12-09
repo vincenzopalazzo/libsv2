@@ -21,28 +21,15 @@ use codec_sv2::{
     Decrypted, Handshake, MessageFrame, NoiseDecoder, NoiseEncoder, SerializedFrame,
     TransportDecryptState, TransportEncryptState,
 };
-use common_messages_sv2::{Protocol, SetupConnection, SetupConnectionSuccess};
+use common_messages_sv2::{
+    Protocol, SetupConnection, SetupConnectionSuccess, MESSAGE_TYPE_SETUP_CONNECTION, MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS,
+};
 use mining_sv2::*;
 use noise_sv2::{Initiator, Responder, ELLSWIFT_ENCODING_SIZE, INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE};
 use secp256k1::hashes::{sha256d, Hash};
 use sha2::digest::generic_array::GenericArray;
 
 mod conformance;
-
-const MSG_SETUP_CONNECTION: u8 = 0x00;
-const MSG_SETUP_CONNECTION_SUCCESS: u8 = 0x01;
-const MSG_OPEN_STANDARD_MINING_CHANNEL: u8 = 0x10;
-const MSG_OPEN_STANDARD_MINING_CHANNEL_SUCCESS: u8 = 0x11;
-const MSG_OPEN_EXTENDED_MINING_CHANNEL: u8 = 0x13;
-const MSG_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS: u8 = 0x14;
-const MSG_NEW_MINING_JOB: u8 = 0x15;
-const MSG_SUBMIT_SHARES_STANDARD: u8 = 0x1a;
-const MSG_SUBMIT_SHARES_EXTENDED: u8 = 0x1b;
-const MSG_SUBMIT_SHARES_SUCCESS: u8 = 0x1c;
-const MSG_SUBMIT_SHARES_ERROR: u8 = 0x1d;
-const MSG_NEW_EXTENDED_MINING_JOB: u8 = 0x1f;
-const MSG_SET_NEW_PREV_HASH: u8 = 0x20;
-const MSG_SET_TARGET: u8 = 0x21;
 
 // General purpose version bits a miner may roll (BIP 320)
 const VERSION_ROLLING_MASK: u32 = 0x1fff_e000;
@@ -157,6 +144,12 @@ fn now() -> u32 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as u32
+}
+
+// The merkle root of the coinbase that an extended job's parts make around
+// the extranonce, which is empty on a standard channel
+fn coinbase_root(prefix: &[u8], extranonce_prefix: &[u8], extranonce: &[u8], suffix: &[u8], path: &[[u8; 32]]) -> [u8; 32] {
+    merkle_root(&[prefix, extranonce_prefix, extranonce, suffix].concat(), path)
 }
 
 fn merkle_root(coinbase: &[u8], path: &[[u8; 32]]) -> [u8; 32] {
@@ -358,7 +351,7 @@ impl Work {
     fn apply(&mut self, msg_type: u8, channel_msg: bool, payload: &mut [u8], channel_id: u32, standard: bool) -> bool {
         assert!(channel_msg, "job messages must carry the channel bit");
         match msg_type {
-            MSG_NEW_EXTENDED_MINING_JOB => {
+            MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB => {
                 let j: NewExtendedMiningJob = from_bytes(payload).expect("NewExtendedMiningJob");
                 assert_eq!(j.channel_id, channel_id);
                 assert!(!standard);
@@ -387,7 +380,7 @@ impl Work {
                     .collect();
                 false
             }
-            MSG_NEW_MINING_JOB => {
+            MESSAGE_TYPE_NEW_MINING_JOB => {
                 let j: NewMiningJob = from_bytes(payload).expect("NewMiningJob");
                 assert_eq!(j.channel_id, channel_id);
                 assert!(standard);
@@ -401,7 +394,7 @@ impl Work {
                 self.merkle_root_std = j.merkle_root.as_bytes().try_into().unwrap();
                 false
             }
-            MSG_SET_NEW_PREV_HASH => {
+            MESSAGE_TYPE_MINING_SET_NEW_PREV_HASH => {
                 let p: SetNewPrevHash = from_bytes(payload).expect("SetNewPrevHash");
                 assert_eq!(p.channel_id, channel_id);
                 assert_eq!(Some(p.job_id), self.job_id, "SetNewPrevHash must reference the future job");
@@ -411,7 +404,7 @@ impl Work {
                 println!("SetNewPrevHash job={} nbits={:#x}", p.job_id, p.nbits);
                 true
             }
-            MSG_SET_TARGET => {
+            MESSAGE_TYPE_SET_TARGET => {
                 let t: SetTarget = from_bytes(payload).expect("SetTarget");
                 assert_eq!(t.channel_id, channel_id);
                 self.target = t.target.as_bytes().try_into().unwrap();
@@ -461,9 +454,9 @@ fn run_initiator(addr: &str, authority: &str, standard: bool) {
         firmware: "stratum crates".try_into().unwrap(),
         device_id: "".try_into().unwrap(),
     };
-    link.send(setup, MSG_SETUP_CONNECTION, false);
+    link.send(setup, MESSAGE_TYPE_SETUP_CONNECTION, false);
     let mut f = link.recv();
-    assert_eq!(f.header().msg_type(), MSG_SETUP_CONNECTION_SUCCESS, "SetupConnection rejected");
+    assert_eq!(f.header().msg_type(), MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS, "SetupConnection rejected");
     assert!(!f.header().channel_msg());
     let ok: SetupConnectionSuccess = from_bytes(f.payload()).expect("SetupConnectionSuccess");
     println!("SetupConnectionSuccess version={} flags={:#x}", ok.used_version, ok.flags);
@@ -477,9 +470,9 @@ fn run_initiator(addr: &str, authority: &str, standard: bool) {
             nominal_hash_rate: 1.0e6,
             max_target: U256::new(&max_target).unwrap(),
         };
-        link.send(open, MSG_OPEN_STANDARD_MINING_CHANNEL, false);
+        link.send(open, MESSAGE_TYPE_OPEN_STANDARD_MINING_CHANNEL, false);
         let mut f = link.recv();
-        assert_eq!(f.header().msg_type(), MSG_OPEN_STANDARD_MINING_CHANNEL_SUCCESS, "channel rejected");
+        assert_eq!(f.header().msg_type(), MESSAGE_TYPE_OPEN_STANDARD_MINING_CHANNEL_SUCCESS, "channel rejected");
         let ok: OpenStandardMiningChannelSuccess = from_bytes(f.payload()).expect("OpenStandardMiningChannelSuccess");
         println!("OpenStandardMiningChannelSuccess channel={}", ok.channel_id);
         let t: [u8; 32] = ok.target.as_bytes().try_into().unwrap();
@@ -492,9 +485,9 @@ fn run_initiator(addr: &str, authority: &str, standard: bool) {
             max_target: U256::new(&max_target).unwrap(),
             min_extranonce_size: 8,
         };
-        link.send(open, MSG_OPEN_EXTENDED_MINING_CHANNEL, false);
+        link.send(open, MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL, false);
         let mut f = link.recv();
-        assert_eq!(f.header().msg_type(), MSG_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS, "channel rejected");
+        assert_eq!(f.header().msg_type(), MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS, "channel rejected");
         let ok: OpenExtendedMiningChannelSuccess = from_bytes(f.payload()).expect("OpenExtendedMiningChannelSuccess");
         println!(
             "OpenExtendedMiningChannelSuccess channel={} extranonce_size={} prefix={}",
@@ -525,11 +518,7 @@ fn run_initiator(addr: &str, authority: &str, standard: bool) {
         let root = if standard {
             job.merkle_root_std
         } else {
-            let mut cb = job.prefix.clone();
-            cb.extend_from_slice(&extranonce_prefix);
-            cb.extend_from_slice(&extranonce);
-            cb.extend_from_slice(&job.suffix);
-            merkle_root(&cb, &job.path)
+            coinbase_root(&job.prefix, &extranonce_prefix, &extranonce, &job.suffix, &job.path)
         };
         work.quiet = true;
         let found = mine(job.version, job.rolling, &job.prev.unwrap(), &root, job.min_ntime, job.nbits, &job.target, || {
@@ -555,7 +544,7 @@ fn run_initiator(addr: &str, authority: &str, standard: bool) {
             ntime,
             version,
         };
-        link.send(s, MSG_SUBMIT_SHARES_STANDARD, true);
+        link.send(s, MESSAGE_TYPE_SUBMIT_SHARES_STANDARD, true);
     } else {
         let s = SubmitSharesExtended {
             channel_id,
@@ -566,14 +555,14 @@ fn run_initiator(addr: &str, authority: &str, standard: bool) {
             version,
             extranonce: B032::new(&extranonce).unwrap(),
         };
-        link.send(s, MSG_SUBMIT_SHARES_EXTENDED, true);
+        link.send(s, MESSAGE_TYPE_SUBMIT_SHARES_EXTENDED, true);
     }
 
     // work updates may be queued ahead of the reply
     loop {
         let (msg_type, channel_msg, mut payload) = updates.recv().expect("connection closed before the share reply");
         match msg_type {
-            MSG_SUBMIT_SHARES_SUCCESS => {
+            MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS => {
                 let s: SubmitSharesSuccess = from_bytes(&mut payload).expect("SubmitSharesSuccess");
                 assert_eq!(s.channel_id, channel_id);
                 assert_eq!(s.last_sequence_number, 0);
@@ -581,7 +570,7 @@ fn run_initiator(addr: &str, authority: &str, standard: bool) {
                 println!("SubmitSharesSuccess sum={}", s.new_shares_sum);
                 break;
             }
-            MSG_SUBMIT_SHARES_ERROR => {
+            MESSAGE_TYPE_SUBMIT_SHARES_ERROR => {
                 let e: SubmitSharesError = from_bytes(&mut payload).expect("SubmitSharesError");
                 panic!("share rejected: {}", e.error_code.as_utf8_or_hex());
             }
@@ -624,7 +613,7 @@ fn run_responder(port: u16) {
     let mut link = Link::new(stream, enc, dec);
 
     let mut f = link.recv();
-    assert_eq!(f.header().msg_type(), MSG_SETUP_CONNECTION);
+    assert_eq!(f.header().msg_type(), MESSAGE_TYPE_SETUP_CONNECTION);
     let sc: SetupConnection = from_bytes(f.payload()).expect("SetupConnection");
     println!(
         "SetupConnection flags={:#x} vendor={} firmware={}",
@@ -633,7 +622,7 @@ fn run_responder(port: u16) {
         sc.firmware.as_utf8_or_hex()
     );
     assert!(sc.min_version <= 2 && sc.max_version >= 2);
-    link.send(SetupConnectionSuccess { used_version: 2, flags: 0 }, MSG_SETUP_CONNECTION_SUCCESS, false);
+    link.send(SetupConnectionSuccess { used_version: 2, flags: 0 }, MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS, false);
 
     let target = target_from_shift(12);
     let extranonce_prefix = [0xa1u8, 0xb2, 0xc3, 0xd4];
@@ -649,7 +638,7 @@ fn run_responder(port: u16) {
 
     let mut f = link.recv();
     let standard = match f.header().msg_type() {
-        MSG_OPEN_EXTENDED_MINING_CHANNEL => {
+        MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL => {
             let o: OpenExtendedMiningChannel = from_bytes(f.payload()).expect("OpenExtendedMiningChannel");
             println!("OpenExtendedMiningChannel user={} min_extranonce={}", o.user_identity.as_utf8_or_hex(), o.min_extranonce_size);
             assert!(o.min_extranonce_size <= extranonce_size);
@@ -661,10 +650,10 @@ fn run_responder(port: u16) {
                 extranonce_prefix: B032::new(&extranonce_prefix).unwrap(),
                 group_channel_id: 0,
             };
-            link.send(ok, MSG_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS, false);
+            link.send(ok, MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS, false);
             false
         }
-        MSG_OPEN_STANDARD_MINING_CHANNEL => {
+        MESSAGE_TYPE_OPEN_STANDARD_MINING_CHANNEL => {
             let o: OpenStandardMiningChannel = from_bytes(f.payload()).expect("OpenStandardMiningChannel");
             println!("OpenStandardMiningChannel user={}", o.user_identity.as_utf8_or_hex());
             let ok = OpenStandardMiningChannelSuccess {
@@ -674,19 +663,14 @@ fn run_responder(port: u16) {
                 extranonce_prefix: B032::new(&extranonce_prefix).unwrap(),
                 group_channel_id: 0,
             };
-            link.send(ok, MSG_OPEN_STANDARD_MINING_CHANNEL_SUCCESS, false);
+            link.send(ok, MESSAGE_TYPE_OPEN_STANDARD_MINING_CHANNEL_SUCCESS, false);
             true
         }
         other => panic!("unexpected message {other:#x}"),
     };
 
     let job_id = 100u32;
-    let std_root = {
-        let mut cb = prefix.clone();
-        cb.extend_from_slice(&extranonce_prefix);
-        cb.extend_from_slice(&suffix);
-        merkle_root(&cb, &path)
-    };
+    let std_root = coinbase_root(&prefix, &extranonce_prefix, &[], &suffix, &path);
     if standard {
         let j = NewMiningJob {
             channel_id,
@@ -695,7 +679,7 @@ fn run_responder(port: u16) {
             version,
             merkle_root: U256::new(&std_root).unwrap(),
         };
-        link.send(j, MSG_NEW_MINING_JOB, true);
+        link.send(j, MESSAGE_TYPE_NEW_MINING_JOB, true);
     } else {
         let path_items: Vec<U256> = path.iter().map(|p| U256::new(p).unwrap()).collect();
         let j = NewExtendedMiningJob {
@@ -708,7 +692,7 @@ fn run_responder(port: u16) {
             coinbase_tx_prefix: B064K::new(&prefix).unwrap(),
             coinbase_tx_suffix: B064K::new(&suffix).unwrap(),
         };
-        link.send(j, MSG_NEW_EXTENDED_MINING_JOB, true);
+        link.send(j, MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB, true);
     }
     let p = SetNewPrevHash {
         channel_id,
@@ -717,17 +701,17 @@ fn run_responder(port: u16) {
         ntime_start: min_ntime,
         nbits,
     };
-    link.send(p, MSG_SET_NEW_PREV_HASH, true);
+    link.send(p, MESSAGE_TYPE_MINING_SET_NEW_PREV_HASH, true);
     println!("sent job {job_id}");
 
     let mut f = link.recv();
     assert!(f.header().channel_msg());
     let (seq, sjob, nonce, ntime, sversion, extranonce) = match f.header().msg_type() {
-        MSG_SUBMIT_SHARES_EXTENDED => {
+        MESSAGE_TYPE_SUBMIT_SHARES_EXTENDED => {
             let s: SubmitSharesExtended = from_bytes(f.payload()).expect("SubmitSharesExtended");
             (s.sequence_number, s.job_id, s.nonce, s.ntime, s.version, s.extranonce.as_bytes().to_vec())
         }
-        MSG_SUBMIT_SHARES_STANDARD => {
+        MESSAGE_TYPE_SUBMIT_SHARES_STANDARD => {
             let s: SubmitSharesStandard = from_bytes(f.payload()).expect("SubmitSharesStandard");
             (s.sequence_number, s.job_id, s.nonce, s.ntime, s.version, Vec::new())
         }
@@ -735,16 +719,12 @@ fn run_responder(port: u16) {
     };
     assert_eq!(sjob, job_id);
     assert!(ntime >= min_ntime);
-    assert_eq!(sversion & !0x1fff_e000, version & !0x1fff_e000, "non-rollable version bits changed");
+    assert_eq!(sversion & !VERSION_ROLLING_MASK, version & !VERSION_ROLLING_MASK, "non-rollable version bits changed");
     let root = if standard {
         std_root
     } else {
         assert_eq!(extranonce.len(), extranonce_size as usize);
-        let mut cb = prefix.clone();
-        cb.extend_from_slice(&extranonce_prefix);
-        cb.extend_from_slice(&extranonce);
-        cb.extend_from_slice(&suffix);
-        merkle_root(&cb, &path)
+        coinbase_root(&prefix, &extranonce_prefix, &extranonce, &suffix, &path)
     };
     let h = header_hash(sversion, &prev, &root, ntime, nbits, nonce);
     println!("share hash {}", to_hex(&h));
@@ -755,7 +735,7 @@ fn run_responder(port: u16) {
             new_submits_accepted_count: 1,
             new_shares_sum: 1,
         };
-        link.send(s, MSG_SUBMIT_SHARES_SUCCESS, true);
+        link.send(s, MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS, true);
         println!("accepted share");
         println!("INTEROP OK (sri responder)");
     } else {
@@ -764,7 +744,7 @@ fn run_responder(port: u16) {
             sequence_number: seq,
             error_code: "difficulty-too-low".try_into().unwrap(),
         };
-        link.send(e, MSG_SUBMIT_SHARES_ERROR, true);
+        link.send(e, MESSAGE_TYPE_SUBMIT_SHARES_ERROR, true);
         panic!("share from sv2_miner_sim does not meet the target");
     }
 }
