@@ -32,7 +32,6 @@
  */
 
 #include <sodium.h>
-#include <string.h>
 
 #include "sv2_crypto.h"
 

@@ -331,14 +331,12 @@ int sv2_msg_set_extranonce_prefix_decode(const unsigned char *payload, uint32_t 
 
 int sv2_msg_set_group_channel_encode(unsigned char *buf, uint32_t cap, const T_SV2_MSG_SET_GROUP_CHANNEL *m) {
 	T_SV2_WRITER w;
-	uint32_t i;
 	if (m->channel_ids.len != (uint32_t)m->channel_ids_count * 4) return SV2_ERR_INVALID;
 	sv2_frame_begin(&w, buf, cap);
 	sv2_write_u32(&w, m->group_channel_id);
 	sv2_write_u16(&w, m->channel_ids_count);
-	for (i = 0; i < m->channel_ids_count; i++) {
-		sv2_write_u32(&w, sv2_seq_u32_get(m->channel_ids, i));
-	}
+	// the view holds the ids as they go on the wire, little endian
+	sv2_write_bytes(&w, m->channel_ids.data, m->channel_ids.len);
 	return sv2_frame_finish(&w, SV2_EXTENSION_BASE, SV2_MSG_SET_GROUP_CHANNEL, false);
 }
 
